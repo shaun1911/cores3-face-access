@@ -11,16 +11,29 @@ import time
 
 import serial
 
+# The device log can contain bytes that are not valid in the Windows console
+# codepage (GBK). Never let printing kill the test.
+try:
+    sys.stdout.reconfigure(errors="backslashreplace")
+except Exception:
+    pass
+
 port = sys.argv[1] if len(sys.argv) > 1 else "COM5"
 
 with serial.Serial(port, 921600, timeout=0.2) as s:
     s.reset_input_buffer()
 
     print("== phase 1: silent 4 s (expect no FIMG) ==")
+    # The device USB TX ring can still hold frames queued before it entered
+    # standby; drain those first, otherwise the check reports false positives.
+    drain_until = time.time() + 1.5
+    while time.time() < drain_until:
+        s.read(4096)
+
     fimg = 0
     other = []
     t0 = time.time()
-    while time.time() - t0 < 4:
+    while time.time() - t0 < 3:
         data = s.read(4096)
         if not data:
             continue

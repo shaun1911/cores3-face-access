@@ -95,6 +95,9 @@ static lv_obj_t *s_ok_obj;      // full-screen green OK
 static lv_obj_t *s_ng_obj;      // full-screen red NG (skill not allowed)
 static uint32_t s_pause_min = 30;   // minutes to pause after a pass
 static volatile bool s_resume_req;
+static const char *s_last_cn;      // dedupe memory for set_status()
+static uint32_t s_last_col;
+static bool s_ui_dirty;            // force the next set_status() to redraw
 static uint32_t s_ui_updates;      // real LVGL state changes
 static uint32_t s_preview_draws;   // full-frame picture refreshes
 static lv_obj_t *s_standby_obj;    // "STANDBY" screen shown when the PC is away
@@ -179,13 +182,12 @@ static void set_status(const char *line1, const char *line2, uint32_t color)
     s_preview_on = !prompt_only;
 
     // Redrawing the same text every cycle is what made the screen flicker.
-    static const char *last_cn;
-    static uint32_t last_col;
-    if (cn == last_cn && col == last_col) {
+    if (!s_ui_dirty && cn == s_last_cn && col == s_last_col) {
         return;
     }
-    last_cn = cn;
-    last_col = col;
+    s_last_cn = cn;
+    s_last_col = col;
+    s_ui_dirty = false;
     s_ui_updates++;   // this call will touch LVGL
 
     if (!bsp_display_lock(0)) {
@@ -382,6 +384,7 @@ static void ui_ready(void)
 static void standby_enter(void)
 {
     s_standby = true;
+    s_ui_dirty = true;
     s_preview_on = false;
 
     if (bsp_display_lock(0)) {
@@ -400,6 +403,7 @@ static void standby_enter(void)
 static void standby_exit(void)
 {
     s_standby = false;
+    s_ui_dirty = true;
     if (bsp_display_lock(0)) {
         if (s_standby_obj) lv_obj_add_flag(s_standby_obj, LV_OBJ_FLAG_HIDDEN);
         bsp_display_unlock();

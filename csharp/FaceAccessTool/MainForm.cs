@@ -46,6 +46,10 @@ namespace FaceAccessTool
         private Dictionary<long, List<float[]>> _gallery = new Dictionary<long, List<float[]>>();
         private Dictionary<long, string> _names = new Dictionary<long, string>();
         private Dictionary<long, bool> _authorized = new Dictionary<long, bool>();
+        private volatile bool _recognitionReady;   // DB + engine + gallery are usable
+        private bool _loggedNotReady;
+        private bool _mesInited;
+        private System.Windows.Forms.Timer _dbRetry;
 
         private SerialLink _link;
         private System.Windows.Forms.Timer _heartbeat;   // keeps the device out of standby
@@ -355,42 +359,102 @@ namespace FaceAccessTool
         private void InitDb()
         {
             RefreshPorts();
+
+            // The device link is INDEPENDENT of the database. Connect first and start
+            // the heartbeat: if MySQL is down the terminal must still wake up and the
+            // operator must see an explicit "recognition unavailable" instead of a
+            // terminal that silently stays in standby.
+            if (ConfigurationManager.AppSettings["AutoConnect"] == "true" && !_running)
+                ToggleConnect();
+
+            StartRecognitionWorker();
+        }
+
+        private void StartRecognitionWorker()
+        {
             Task.Run(() =>
             {
                 try
                 {
-                    _db = new Db(_conn);
-                    _db.EnsureSchema();
-                    int photos = _db.PhotoCount();
-                    int embs = _db.EmbeddingCount();
-                    _engine = new FaceEngine(_models);
-                    Invoke(new Action(() =>
-                    {
-                        _lbGallery.Text = "人脸库 " + embs + " 条 / 阈值 " + _threshold.ToString("F2");
-                    }));
-                    Log("数据库连接成功，图源 " + photos + " 张，已有特征 " + embs + " 条");
-                    _mes = new Mes.MesService(Mes.MesClientFactory.Create());
-                    _skill = Skill.SkillGate.Create();   // 许可策略：Permits(一次拉取) / Api(每次询问)
-                    Log("MES 模式: " + _mes.Mode + " · 技能策略: " + _skill.Mode);
-                    // 站位信息：启动时取一次
-                    var st = _mes.RefreshStation(Mes.MesClientFactory.StationInfoNo);
-                    Invoke(new Action(() => ApplyStationInfo(st)));
-                    Log(st.HasError ? "MES 站位信息失败: " + st.Error
-                                    : "MES 站位信息: " + st.Description + " (" + st.StationNo + ")");
-
-                    // 本站许可：启动时一次性拉取，之后核验全部本地比对
-                    if (_skill != null && _skill.UsesPermits)
-                        RefreshPermits(false);
-                    Log("正面门控：yaw < " + _frontalYaw.ToString("F2") +
-                        "，人脸宽 >= " + _minFacePx + "px，置信 >= " + _minDetScore.ToString("F2"));
-                    if (embs > 0) LoadGallery();
-                    else Log("特征库为空：点『构建特征库』生成（约 16ms/张）");
+                    InitRecognitionOnce();
                 }
                 catch (Exception ex)
                 {
-                    Log("初始化失败: " + ex.Message);
+                    OnRecognitionFailed(ex);
                 }
             });
+        }
+
+        /// <summary>DB + engine + gallery + MES/permits. Safe to call again after a failure.</summary>
+        private void InitRecognitionOnce()
+        {
+            _db = new Db(_conn);
+            _db.EnsureSchema();
+            int photos = _db.PhotoCount();
+            int embs = _db.EmbeddingCount();
+            _engine = new FaceEngine(_models);
+
+            if (!_mesInited)
+            {
+                _mesInited = true;
+                _mes = new Mes.MesService(Mes.MesClientFactory.Create());
+                _skill = Skill.SkillGate.Create();
+                Log("MES 模式: " + _mes.Mode + " · 技能策略: " + _skill.Mode);
+                var st = _mes.RefreshStation(Mes.MesClientFactory.StationInfoNo);
+                Invoke(new Action(() => ApplyStationInfo(st)));
+                Log(st.HasError ? "MES 站位信息失败: " + st.Error
+                                : "MES 站位信息: " + st.Description + " (" + st.StationNo + ")");
+                if (_skill.UsesPermits) RefreshPermits(false);
+            }
+
+            _recognitionReady = true;
+            _loggedNotReady = false;
+            Log("数据库连接成功，图源 " + photos + " 张，已有特征 " + embs + " 条");
+            Log("正面门控：yaw < " + _frontalYaw.ToString("F2") +
+                "，人脸宽 >= " + _minFacePx + "px，置信 >= " + _minDetScore.ToString("F2"));
+
+            if (embs > 0) LoadGallery();
+            else Log("特征库为空：点「构建特征库」生成（约 16ms/张）");
+        }
+
+        private void OnRecognitionFailed(Exception ex)
+        {
+            _recognitionReady = false;
+            _engine = null;
+            _db = null;
+            Log("数据库/识别初始化失败: " + ex.Message);
+            Log("设备连接与心跳不受影响（终端会保持唤醒）；20 秒后自动重试，或点「从数据库重载」");
+            try
+            {
+                Invoke(new Action(() =>
+                {
+                    _lbGallery.Text = "数据库不可用，20 秒后自动重试";
+                    _lbGallery.ForeColor = Color.Firebrick;
+                }));
+            }
+            catch { /* window already closing */ }
+            ScheduleRecognitionRetry();
+        }
+
+        private void ScheduleRecognitionRetry()
+        {
+            try
+            {
+                Invoke(new Action(() =>
+                {
+                    if (_dbRetry == null)
+                    {
+                        _dbRetry = new System.Windows.Forms.Timer { Interval = 20000 };
+                        _dbRetry.Tick += (s, e) =>
+                        {
+                            _dbRetry.Stop();
+                            StartRecognitionWorker();
+                        };
+                    }
+                    _dbRetry.Start();
+                }));
+            }
+            catch { /* window already closing */ }
         }
 
         private void BuildEmbeddings(int limit)
@@ -428,13 +492,13 @@ namespace FaceAccessTool
             Invoke(new Action(() =>
             {
                 _lbGallery.Text = "特征: " + gallery.Count + " 人 / 阈值 " + _threshold.ToString("F2");
+                _lbGallery.ForeColor = Color.FromArgb(0x33, 0x3A, 0x44);
                 FillPersons();
             }));
             Log("人脸库已加载：" + gallery.Count + " 人，模板共 " +
                 gallery.Values.Sum(v => v.Count) + " 条");
 
-            if (ConfigurationManager.AppSettings["AutoConnect"] == "true" && !_running)
-                Invoke(new Action(() => ToggleConnect()));
+            // (serial auto-connect now happens in InitDb, before the DB is touched)
         }
 
         private void FillPersons()
@@ -469,7 +533,6 @@ namespace FaceAccessTool
         private void ToggleConnect()
         {
             if (_running) { StopWorker(); return; }
-            if (_gallery == null || _gallery.Count == 0) { Log("先构建并加载人脸库"); return; }
             if (_cbPort.SelectedItem == null) { Log("没有可用串口"); return; }
             try
             {
@@ -563,6 +626,33 @@ namespace FaceAccessTool
 
         private void HandleImage(ImageFrame frame)
         {
+            // Recognition unavailable (DB/model/gallery not ready): answer the frame so the
+            // terminal keeps cycling instead of waiting for its 4 s timeout.
+            if (!_recognitionReady || _engine == null || _gallery == null || _gallery.Count == 0)
+            {
+                if (!_loggedNotReady)
+                {
+                    _loggedNotReady = true;
+                    Log("识别不可用（数据库/人脸库未就绪），已回包 unknown 让设备继续循环");
+                }
+                try
+                {
+                    _link?.Write(FrameParser.EncodeResult(frame.Seq, "unknown", null, null,
+                                                          "none", "recognition not ready", _threshold));
+                }
+                catch { }
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        _lbStatus.Text = "识别不可用（数据库未就绪）";
+                        _lbStatus.ForeColor = Color.Firebrick;
+                    }));
+                }
+                catch { }
+                return;
+            }
+            _loggedNotReady = false;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             string status, action = "none", msg;
             long? staffId = null;

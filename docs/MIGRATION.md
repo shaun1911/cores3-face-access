@@ -61,7 +61,8 @@ git clone https://github.com/shaun1911/cores3-face-access.git F:\M5Stack\face-ac
 cd F:\M5Stack\face-access
 
 # 2. 模型（把 *.onnx 放进 models\）
-# 3. 数据库（用便携 MariaDB 举例）
+# 3. 数据库（用便携 MariaDB 举例；不先启动它管理端无法识别，但设备仍会保持唤醒）
+Start-Process '<mariadb>\bin\mysqld.exe' -ArgumentList '--defaults-file=<mariadb>\data\my.ini','--port=3307' -WindowStyle Hidden
 F:\tools\mariadb\bin\mysql.exe --no-defaults -h 127.0.0.1 -P 3307 -u root -e "CREATE DATABASE IF NOT EXISTS afs2 DEFAULT CHARSET utf8mb4"
 F:\tools\mariadb\bin\mysql.exe --no-defaults -h 127.0.0.1 -P 3307 -u root afs2 < data\afs_dump2.sql
 

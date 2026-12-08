@@ -139,7 +139,9 @@ cd F:\M5Stack\face-access; python tools\log_dump.py COM5 10
 # 待机验收（管理端关闭状态跑）：静默应 0 帧，ping 后应收到 wake 且帧恢复
 python tools\standby_test.py COM5
 
-# 数据库
+# 数据库（便携版必须先启动，否则管理端识别不可用）
+Start-Process 'F:\M5Stack\tools\mariadb\mariadb-11.4.14-winx64\bin\mysqld.exe' `
+  -ArgumentList '--defaults-file=F:\M5Stack\tools\mariadb\data\my.ini','--port=3307','--console' -WindowStyle Hidden
 F:\M5Stack\tools\mariadb\mariadb-11.4.14-winx64\bin\mysql.exe --no-defaults -h 127.0.0.1 -P 3307 -u root afs2 -e "SELECT COUNT(*) FROM t_staff;"
 
 # 阈值/判定研究（离线，读 data/admin_frames）
@@ -197,6 +199,8 @@ python tools\gap_rule_study.py
 | 模型注册名 | `FbsLoader: Model ... is not found` | 名字必须与 `.espdl` 文件名完全一致，含后缀 |
 | 管理端编译锁文件 | `MSB3027 文件锁定` | 先 `Stop-Process FaceAccessTool` 再 build |
 | 串口号漂移 | COM5 变其他 | 顶栏刷新串口；`App.config` 的 `Port` |
+| **管理端重开后设备不回** | 数据库没启动 → 旧版 `InitDb` 抛异常，后面的自动连串口从未执行 → 没有心跳 → 设备保持待机 | 已修：设备连接与数据库解耦（先连串口/心跳，识别初始化失败每 20 s 重试）；排查时先看 admin.log 有没有 `数据库/识别初始化失败` |
+| 待机验收偶尔 `silent=False` | 端口缓冲里还有待机前未读走的帧 | `tools/standby_test.py` 已改为先丢弃 1.5 s 旧数据再计数 |
 | `vTaskDelay(0)` 不切换任务 | 空闲时 IDLE 饿死、看门狗告警 | 让出 CPU 要用 `vTaskDelay(1)` 或 `taskYIELD()` |
 | 串口写入非原子 | 读线程的 JSON 回包插进帧头与负载之间 → PC 端 CRC 错 | 所有写串口的地方共用一把 `s_tx_lock` |
 | `git` 的 stderr 触发 PowerShell NativeCommandError | `idf.py build` 看起来失败，其实成功 | `cmd /c "idf.py build > build\build_last.log 2>&1"` 再看日志 |
