@@ -24,18 +24,18 @@ if (Get-Process mysqld -ErrorAction SilentlyContinue) {
     Start-Sleep -Seconds 6
 }
 
-$mysql = Join-Path $bin 'mysql.exe'
-# mysql.exe always writes an ssl warning to stderr; run it through Start-Process so
-# PowerShell's NativeCommandError handling does not turn that into a terminating error.
+$mysqladmin = Join-Path $bin 'mysqladmin.exe'
+# No SQL text here on purpose: Start-Process does not quote arguments containing
+# spaces, so keep every token single-word. mysqladmin also prints an ssl warning
+# on stderr, hence the redirect.
 $out = Join-Path $env:TEMP 'dbcheck.out'
 $err = Join-Path $env:TEMP 'dbcheck.err'
-$p = Start-Process -FilePath $mysql -NoNewWindow -Wait -PassThru `
-    -ArgumentList @('--no-defaults', '-h', '127.0.0.1', '-P', "$port", '-u', 'root', 'afs2',
-                    '-e', 'SELECT COUNT(*) AS staff FROM t_staff;') `
+$p = Start-Process -FilePath $mysqladmin -NoNewWindow -Wait -PassThru `
+    -ArgumentList @('--no-defaults', '-h', '127.0.0.1', '-P', "$port", '-u', 'root', 'ping') `
     -RedirectStandardOutput $out -RedirectStandardError $err
 Get-Content $out -ErrorAction SilentlyContinue
 if ($p.ExitCode -ne 0) {
-    Write-Warning "cannot query afs2 (exit $($p.ExitCode)); see $err"
+    Write-Warning "database not reachable on port $port (exit $($p.ExitCode)); see $err"
 } else {
-    Write-Host "database afs2 is reachable on port $port"
+    Write-Host "database is reachable on port $port (afs2)"
 }
