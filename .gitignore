@@ -56,3 +56,6 @@ _*.txt
 samples/
 .vs/
 *.user
+
+# migration packages (data + SDK, never commit)
+dist/
