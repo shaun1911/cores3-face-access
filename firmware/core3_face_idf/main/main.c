@@ -1,9 +1,18 @@
-// CoreS3 浜鸿劯闂ㄧ 路 璁惧绔浐浠?v0.2锛堢浉鏈?+ 鎺ㄥ抚锛?//
-//  鎷嶇収(RGB565) -> JPEG 缂栫爜 -> "FIMG" 甯?-> USB-CDC -> 绛?PC 鐨?result -> 灞忔樉/铚傞福
+// CoreS3 access-control terminal (device side).
 //
-// 鍗忚瑙?docs/PROTOCOL.md锛?//   璁惧 -> PC : "FIMG" | u32 len | u16 seq | jpeg | u32 crc32   (灏忕)
-//   PC -> 璁惧 : {"ev":"result","seq":7,"status":"authorized","staff_id":2152,...}\n
-//   璁惧 -> PC : {"ev":"ready","fw":"0.2","serial":"...","mac":"..."}\n
+//   capture (GC0308 RGB565) -> JPEG -> "FIMG" frame -> USB-CDC -> PC
+//   PC verdict  -> display (green OK / red NG / vertical status) + buzzer
+//
+// Protocol (see docs/PROTOCOL.md):
+//   device -> PC : "FIMG" | u32 len | u16 seq | jpeg | u32 crc32   (little endian)
+//   PC -> device : {"ev":"result","seq":7,"status":"authorized","staff_id":10001,...}\n
+//                  {"cmd":"policy"|"resume"|"gate"|"log"|"capture"|"ping"|"reboot",...}\n
+//   device -> PC : {"ev":"ready"|"battery"|"batt"|"camera"|"wake"|...}\n
+//
+// Standby: the admin tool pings every 3 s. If nothing is received for
+// LINK_TIMEOUT_MS the camera is stopped, the panel is dimmed and the device
+// shows STANDBY until the next inbound byte wakes it up again.
+
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -21,6 +30,7 @@
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "bsp/esp-bsp.h"
+#include "battery.h"
 #include "bsp/m5stack_core_s3.h"
 #include "esp_video_device.h"
 #include "esp_video_init.h"
@@ -28,12 +38,12 @@
 #include "esp_jpeg_enc.h"
 #include "lvgl.h"
 
-static const char *FW = "1.1";
+static const char *FW = "2.0";
 static const char *TAG = "face3";
 
 LV_FONT_DECLARE(font_cn);
 LV_FONT_DECLARE(font_big);
-LV_FONT_DECLARE(font_ok);   // only the glyphs used by the status column
+LV_FONT_DECLARE(font_ok);   // "OK" / "NG" glyphs for the full-screen verdict
 
 #define CAM_W 320
 #define CAM_H 240
@@ -41,6 +51,8 @@ LV_FONT_DECLARE(font_ok);   // only the glyphs used by the status column
 #define LOOP_PAUSE_MS 0     // camera is the bottleneck; do not add latency
 #define CAPTURE_INTERVAL_MS 2000
 #define RESULT_TIMEOUT_MS 4000
+#define LINK_TIMEOUT_MS 8000      // no inbound traffic -> PC is gone -> standby
+#define IDLE_YIELD_MS 1           // vTaskDelay(0) does not yield on FreeRTOS
 
 static int s_vfd = -1;
 static uint8_t *s_buf[BUF_COUNT];
@@ -86,7 +98,12 @@ static lv_obj_t *s_ng_obj;      // full-screen red NG (skill not allowed)
 static uint32_t s_pause_min = 30;   // minutes to pause after a pass
 static volatile bool s_resume_req;
 static uint32_t s_ui_updates;      // real LVGL state changes
-static uint32_t s_preview_draws;   // full-frame picture refreshes   // only refresh the picture while somebody is in view   // 'please look here' shown when nobody is in view
+static uint32_t s_preview_draws;   // full-frame picture refreshes
+static lv_obj_t *s_standby_obj;    // "STANDBY" screen shown when the PC is away
+static bool s_standby;
+static SemaphoreHandle_t s_tx_lock;      // serialises every write to the PC (C1)
+static volatile uint32_t s_last_rx_ms;   // last inbound byte from the PC
+static volatile bool s_resume_req;
 
 typedef struct {
     SemaphoreHandle_t sem;
@@ -120,15 +137,32 @@ static uint32_t crc32_buf(const uint8_t *data, size_t len)
     return crc ^ 0xFFFFFFFFu;
 }
 
+// Every byte the device sends goes through s_tx_lock: header/payload/tail of a
+// frame must never be interleaved with a JSON reply from the reader task.
+static void tx_begin(void)
+{
+    if (s_tx_lock) xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+}
+
+static void tx_end(void)
+{
+    if (s_tx_lock) xSemaphoreGive(s_tx_lock);
+}
+
 static void send_line(const char *text)
 {
+    tx_begin();
     usb_serial_jtag_write_bytes((const uint8_t *)text, strlen(text), pdMS_TO_TICKS(200));
     usb_serial_jtag_write_bytes((const uint8_t *)"\n", 1, pdMS_TO_TICKS(200));
+    tx_end();
 }
 
 static void set_status(const char *line1, const char *line2, uint32_t color)
 {
     (void)line2;
+    if (!s_status) {
+        return;   // UI never came up (display lock failed at boot): stay silent
+    }
     // Three states only, stacked vertically for the right-hand column.
     const char *cn = "\u672a\n\u8bc6\n\u522b\n\u5230\n\u4eba\n\u8138";  // 未识别到人脸
     uint32_t col = 0xb8c4d0;
@@ -156,7 +190,11 @@ static void set_status(const char *line1, const char *line2, uint32_t color)
     last_col = col;
     s_ui_updates++;   // this call will touch LVGL
 
-    if (!bsp_display_lock(0)) return;
+    if (!bsp_display_lock(0)) {
+        static uint32_t lock_fail;
+        if ((lock_fail++ % 20) == 0) ESP_LOGW(TAG, "set_status: lock failed (%lu)", (unsigned long)lock_fail);
+        return;
+    }
     lv_label_set_text(s_status, cn);
     lv_obj_set_style_text_color(s_status, lv_color_hex(col), 0);
 
@@ -198,7 +236,11 @@ static void preview_update(void)
 
 static void ui_ready(void)
 {
-    if (!bsp_display_lock(0)) return;
+    if (!bsp_display_lock(0)) {
+        ESP_LOGE(TAG, "ui_ready: display lock FAILED");
+        return;
+    }
+    ESP_LOGI(TAG, "ui_ready: lock ok");
     lv_obj_t *scr = lv_screen_active();
     lv_obj_set_style_bg_color(scr, lv_color_hex(0x101820), 0);
 
@@ -215,12 +257,13 @@ static void ui_ready(void)
         s_shot_dsc.data_size = CAM_W * CAM_H * 2;
 
         s_cam_obj = lv_image_create(scr);
+    { lv_mem_monitor_t m; lv_mem_monitor(&m); ESP_LOGI(TAG, "ui-stage-%s ok=%d lvfree=%u frag=%u used=%u%%", "image", 1, (unsigned)m.free_size, (unsigned)m.frag_pct, (unsigned)m.used_pct); }
         lv_image_set_src(s_cam_obj, &s_shot_dsc);
         lv_obj_align(s_cam_obj, LV_ALIGN_CENTER, 0, 0);
     }
 
     lv_obj_t *title = lv_label_create(scr);
-    lv_label_set_text(title, "CoreS3 face access  v1.1");
+    lv_label_set_text_fmt(title, "CoreS3 face access  v%s", FW);
     lv_obj_set_style_text_color(title, lv_color_hex(0x7fd4ff), 0);
     lv_obj_set_style_bg_color(title, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(title, LV_OPA_50, 0);
@@ -239,6 +282,7 @@ static void ui_ready(void)
     lv_obj_clear_flag(col, LV_OBJ_FLAG_SCROLLABLE);
 
     s_status = lv_label_create(col);
+    { lv_mem_monitor_t m; lv_mem_monitor(&m); ESP_LOGI(TAG, "ui-stage-%s ok=%d lvfree=%u frag=%u used=%u%%", "status_label", 1, (unsigned)m.free_size, (unsigned)m.frag_pct, (unsigned)m.used_pct); }
     lv_label_set_text(s_status, "\u672a\n\u8bc6\n\u522b\n\u5230\n\u4eba\n\u8138");
     lv_obj_set_style_text_font(s_status, &font_cn, 0);
     lv_obj_set_style_text_color(s_status, lv_color_hex(0xb8c4d0), 0);
@@ -247,6 +291,7 @@ static void ui_ready(void)
     lv_obj_center(s_status);
 
     s_prompt = lv_label_create(scr);
+    { lv_mem_monitor_t m; lv_mem_monitor(&m); ESP_LOGI(TAG, "ui-stage-%s ok=%d lvfree=%u frag=%u used=%u%%", "prompt", 1, (unsigned)m.free_size, (unsigned)m.frag_pct, (unsigned)m.used_pct); }
     lv_label_set_text(s_prompt, "\u8bf7\u770b\n\u8fd9\u91cc");   // 请看 / 这里 (2x2, fills the screen)
     lv_obj_set_style_text_font(s_prompt, &font_big, 0);
     lv_obj_set_style_text_color(s_prompt, lv_color_hex(0xffd200), 0);
@@ -255,6 +300,7 @@ static void ui_ready(void)
 
     // full-screen green 'OK' shown when the door is unlocked
     s_ok_obj = lv_obj_create(scr);
+    { lv_mem_monitor_t m; lv_mem_monitor(&m); ESP_LOGI(TAG, "ui-stage-%s ok=%d lvfree=%u frag=%u used=%u%%", "ok", 1, (unsigned)m.free_size, (unsigned)m.frag_pct, (unsigned)m.used_pct); }
     lv_obj_set_size(s_ok_obj, BSP_LCD_H_RES, BSP_LCD_V_RES);
     lv_obj_center(s_ok_obj);
     lv_obj_set_style_bg_color(s_ok_obj, lv_color_hex(0x00c853), 0);
@@ -272,6 +318,7 @@ static void ui_ready(void)
     lv_obj_add_flag(s_ok_obj, LV_OBJ_FLAG_HIDDEN);
 
     s_ng_obj = lv_obj_create(scr);
+    { lv_mem_monitor_t m; lv_mem_monitor(&m); ESP_LOGI(TAG, "ui-stage-%s ok=%d lvfree=%u frag=%u used=%u%%", "ng", 1, (unsigned)m.free_size, (unsigned)m.frag_pct, (unsigned)m.used_pct); }
     lv_obj_set_size(s_ng_obj, BSP_LCD_H_RES, BSP_LCD_V_RES);
     lv_obj_center(s_ng_obj);
     lv_obj_set_style_bg_color(s_ng_obj, lv_color_hex(0xc62828), 0);
@@ -288,8 +335,27 @@ static void ui_ready(void)
     lv_obj_center(ng);
     lv_obj_add_flag(s_ng_obj, LV_OBJ_FLAG_HIDDEN);
 
-    s_detail = lv_label_create(scr);
-    lv_obj_add_flag(s_detail, LV_OBJ_FLAG_HIDDEN);
+    ESP_LOGI(TAG, "ui_ready END: prompt=%d cam=%d ok=%d ng=%d status=%d",
+             (int)(s_prompt != NULL), (int)(s_cam_obj != NULL),
+             (int)(s_ok_obj != NULL), (int)(s_ng_obj != NULL), (int)(s_status != NULL));
+
+    // standby screen: the admin tool is not connected, so the camera is off
+    s_standby_obj = lv_obj_create(scr);
+    lv_obj_set_size(s_standby_obj, BSP_LCD_H_RES, BSP_LCD_V_RES);
+    lv_obj_center(s_standby_obj);
+    lv_obj_set_style_bg_color(s_standby_obj, lv_color_hex(0x05070a), 0);
+    lv_obj_set_style_bg_opa(s_standby_obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_standby_obj, 0, 0);
+    lv_obj_set_style_radius(s_standby_obj, 0, 0);
+    lv_obj_clear_flag(s_standby_obj, LV_OBJ_FLAG_SCROLLABLE);
+    {
+        lv_obj_t *lbl = lv_label_create(s_standby_obj);
+        lv_label_set_text(lbl, "STANDBY\nPC offline");
+        lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(0x5b6675), 0);
+        lv_obj_center(lbl);
+    }
+    lv_obj_add_flag(s_standby_obj, LV_OBJ_FLAG_HIDDEN);
 
     // name banner area (filled by the PC, empty until a match)
     s_banner = heap_caps_calloc(1, BANNER_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -309,6 +375,42 @@ static void ui_ready(void)
     }
 
     bsp_display_unlock();
+}
+
+// ------------------------------------------------------------------ standby
+// The PC is considered gone when nothing arrives for LINK_TIMEOUT_MS. Standby
+// stops capturing (saves power, stops the panel from flickering) and dims the
+// backlight; the USB reader task stays alive so the next byte wakes us.
+static void standby_enter(void)
+{
+    s_standby = true;
+    s_preview_on = false;
+
+    if (bsp_display_lock(0)) {
+        if (s_cam_obj) lv_obj_add_flag(s_cam_obj, LV_OBJ_FLAG_HIDDEN);
+        if (s_prompt) lv_obj_add_flag(s_prompt, LV_OBJ_FLAG_HIDDEN);
+        if (s_ok_obj) lv_obj_add_flag(s_ok_obj, LV_OBJ_FLAG_HIDDEN);
+        if (s_ng_obj) lv_obj_add_flag(s_ng_obj, LV_OBJ_FLAG_HIDDEN);
+        if (s_banner_obj) lv_obj_add_flag(s_banner_obj, LV_OBJ_FLAG_HIDDEN);
+        if (s_standby_obj) lv_obj_remove_flag(s_standby_obj, LV_OBJ_FLAG_HIDDEN);
+        bsp_display_unlock();
+    }
+    bsp_display_brightness_set(15);
+    ESP_LOGW(TAG, "standby: no PC traffic for %d ms, capture paused", LINK_TIMEOUT_MS);
+}
+
+static void standby_exit(void)
+{
+    s_standby = false;
+    if (bsp_display_lock(0)) {
+        if (s_standby_obj) lv_obj_add_flag(s_standby_obj, LV_OBJ_FLAG_HIDDEN);
+        bsp_display_unlock();
+    }
+    bsp_display_brightness_set(100);
+    // force the next set_status() to redraw even if the text is unchanged
+    set_status("waiting", "link restored", 0x66dd88);
+    ESP_LOGW(TAG, "standby: PC is back, capture resumed");
+    send_line("{\"ev\":\"wake\"}");
 }
 
 // ------------------------------------------------------------------ camera
@@ -398,10 +500,16 @@ static uint32_t camera_grab(uint8_t **out)
         return 0;
     }
 
+    if (buf.index >= BUF_COUNT || !s_buf[buf.index]) {
+        ESP_LOGW(TAG, "DQBUF index %u out of range", (unsigned)buf.index);
+        ioctl(s_vfd, VIDIOC_QBUF, &buf);
+        return 0;
+    }
     uint32_t src_size = buf.bytesused ? buf.bytesused : s_buf_len[buf.index];
 
     // Gate 1: only pay for JPEG encoding + USB transfer when a face is present.
-    if (s_fd_ok && s_fd_gate) {   // 150ms of inference we only pay when gating
+    if (s_fd_ok && s_fd_gate) {   // ~150 ms of inference, paid only when gating
+        (void)0;
         float score = 0;
         int fw = 0, fh = 0, cx = 0, cy = 0;
         s_faces = fd_detect(s_buf[buf.index], CAM_W, CAM_H, &score, &fw, &fh, &cx, &cy);
@@ -414,16 +522,20 @@ static uint32_t camera_grab(uint8_t **out)
                  s_force_send ? " (debug frame)" : "");
     }
 
-    // preview first, but only every 2nd frame: a full-screen 153KB update starves
-    // the camera DMA and drops the capture rate to ~1 fps
-    if (s_shot && s_preview_on) {
+    // Live preview: a full-screen 153 KB invalidate per frame is what makes the
+    // panel flicker, so it only runs while somebody is actually in view.
+    static uint8_t preview_skip;
+    if (s_shot && s_preview_on && (preview_skip++ & 1) == 0) {
         uint32_t t_copy0 = now_ms();
-        const uint16_t *src = (const uint16_t *)s_buf[buf.index];
-        uint16_t *dst = (uint16_t *)s_shot;
-        const size_t px = (size_t)CAM_W * CAM_H;
-        for (size_t i = 0; i < px; i++) {
-            uint16_t v = src[i];
-            dst[i] = (uint16_t)((v >> 8) | (v << 8));
+        // Two pixels per iteration. NOTE: swap the two halves of each 16-bit pixel
+        // (byte order inside the pixel), NOT the 32-bit word - a plain bswap32
+        // would also exchange the two neighbouring pixels.
+        const uint32_t *src = (const uint32_t *)s_buf[buf.index];
+        uint32_t *dst = (uint32_t *)s_shot;
+        const size_t pairs = ((size_t)CAM_W * CAM_H) / 2;
+        for (size_t i = 0; i < pairs; i++) {
+            uint32_t v = src[i];
+            dst[i] = ((v & 0x00FF00FFu) << 8) | ((v & 0xFF00FF00u) >> 8);
         }
         uint32_t copy_ms = now_ms() - t_copy0;
         preview_update();
@@ -449,10 +561,10 @@ static bool write_all(const uint8_t *data, size_t len)
     size_t off = 0;
     while (off < len) {
         size_t chunk = len - off;
-        if (chunk > 2048) {
-            chunk = 2048;
+        if (chunk > 512) {
+            chunk = 512;
         }
-        int wrote = usb_serial_jtag_write_bytes(data + off, chunk, pdMS_TO_TICKS(2000));
+        int wrote = usb_serial_jtag_write_bytes(data + off, chunk, pdMS_TO_TICKS(200));
         if (wrote <= 0) {
             ESP_LOGW(TAG, "usb write stalled at %u/%u", (unsigned)off, (unsigned)len);
             return false;
@@ -469,7 +581,9 @@ static void send_frame(uint16_t seq, const uint8_t *jpg, uint32_t len)
                        seq & 0xFF, (seq >> 8) & 0xFF};
     uint32_t crc = crc32_buf(jpg, len);
     uint8_t tail[4] = {crc & 0xFF, (crc >> 8) & 0xFF, (crc >> 16) & 0xFF, (crc >> 24) & 0xFF};
+    tx_begin();
     bool ok = write_all(hdr, sizeof(hdr)) && write_all(jpg, len) && write_all(tail, sizeof(tail));
+    tx_end();
     if (!ok) {
         ESP_LOGW(TAG, "frame %u: usb write incomplete", seq);
     }
@@ -491,6 +605,9 @@ static bool json_number(const char *line, const char *key, long *out)
 
 static void json_string(const char *line, const char *key, char *out, size_t cap)
 {
+    if (!out || cap == 0) {
+        return;
+    }
     char pat[48];
     snprintf(pat, sizeof(pat), "\"%s\":\"", key);
     const char *p = strstr(line, pat);
@@ -531,6 +648,12 @@ static void handle_command(const char *line)
                             : "{\"ev\":\"gate\",\"on_device\":false}");
     } else if (strstr(line, "\"cmd\":\"capture\"")) {
         s_last_capture = 0;
+    } else if (strstr(line, "\"cmd\":\"log\"")) {
+        // {"cmd":"log","on":true} -> verbose, anything else -> quiet
+        bool verbose = strstr(line, "\"on\":true") != NULL;
+        esp_log_level_set(TAG, verbose ? ESP_LOG_INFO : ESP_LOG_WARN);
+        send_line(verbose ? "{\"ev\":\"log\",\"level\":\"info\"}"
+                          : "{\"ev\":\"log\",\"level\":\"warn\"}");
     }
 }
 
@@ -583,6 +706,7 @@ static void rx_line(const char *line)
 
 static void rx_feed_byte(uint8_t b)
 {
+    s_last_rx_ms = now_ms();   // any inbound byte keeps the link alive
     switch (s_rx) {
     case RX_LINE:
         if (b == '\n') {
@@ -659,13 +783,13 @@ static void rx_feed_byte(uint8_t b)
 // dedicated USB reader: every line is handled, results go through a semaphore
 static void usb_reader_task(void *arg)
 {
+    // Read in chunks: the 33 KB FNAM banner used to cost 33 000 driver calls.
+    static uint8_t chunk[128];
     while (true) {
-        uint8_t byte;
-        int got = usb_serial_jtag_read_bytes(&byte, 1, pdMS_TO_TICKS(100));
-        if (got <= 0) {
-            continue;
+        int got = usb_serial_jtag_read_bytes(chunk, sizeof(chunk), pdMS_TO_TICKS(100));
+        for (int i = 0; i < got; i++) {
+            rx_feed_byte(chunk[i]);
         }
-        rx_feed_byte(byte);
     }
 }
 
@@ -674,8 +798,45 @@ void app_main(void)
 {
     ESP_LOGI(TAG, "face-access firmware %s", FW);
 
-    bsp_display_start();
+    ESP_LOGI(TAG, "display: starting");
+    lv_display_t *disp = bsp_display_start();
+    ESP_LOGI(TAG, "display: %s", disp ? "ok" : "FAILED");
+    ESP_LOGI(TAG, "heap free=%u internal=%u psram=%u",
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     ui_ready();
+    bsp_display_backlight_on();
+    ESP_LOGI(TAG, "backlight on");
+
+    // ---- display self-test: solid blue for 1.5 s, so a blank screen can be
+    // told apart from a rendering problem ----
+    if (bsp_display_lock(0)) {
+        lv_obj_t *probe = lv_obj_create(lv_screen_active());
+        lv_obj_set_size(probe, 320, 240);
+        lv_obj_center(probe);
+        lv_obj_set_style_bg_color(probe, lv_color_hex(0x0055ff), 0);
+        lv_obj_set_style_bg_opa(probe, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(probe, 0, 0);
+        lv_obj_set_style_radius(probe, 0, 0);
+        lv_obj_clear_flag(probe, LV_OBJ_FLAG_SCROLLABLE);
+        bsp_display_unlock();
+        ESP_LOGI(TAG, "selftest: blue screen shown");
+        vTaskDelay(pdMS_TO_TICKS(1500));
+        if (bsp_display_lock(0)) {
+            lv_obj_delete(probe);
+            ESP_LOGI(TAG, "selftest: removed (ok=%d ng=%d prompt=%d cam=%d)",
+                     lv_obj_has_flag(s_ok_obj, LV_OBJ_FLAG_HIDDEN),
+                     lv_obj_has_flag(s_ng_obj, LV_OBJ_FLAG_HIDDEN),
+                     s_prompt ? lv_obj_has_flag(s_prompt, LV_OBJ_FLAG_HIDDEN) : -1,
+                     s_cam_obj ? lv_obj_has_flag(s_cam_obj, LV_OBJ_FLAG_HIDDEN) : -1);
+            bsp_display_unlock();
+        } else {
+            ESP_LOGE(TAG, "selftest: second lock FAILED");
+        }
+    } else {
+        ESP_LOGE(TAG, "selftest: first lock FAILED");
+    }
 
     usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
     cfg.tx_buffer_size = 16384;
@@ -684,6 +845,12 @@ void app_main(void)
 
     // only start reading after the driver exists, otherwise the read API runs on
     // an uninitialised queue (that was the LoadProhibited panic)
+    s_tx_lock = xSemaphoreCreateMutex();
+    configASSERT(s_tx_lock);
+
+    // warm the CRC table before two tasks can race on its lazy init
+    crc32_buf((const uint8_t *)"", 0);
+
     s_result.sem = xSemaphoreCreateBinary();
     configASSERT(s_result.sem);
     BaseType_t created = xTaskCreate(usb_reader_task, "usb_reader", 5120, NULL, 5, NULL);
@@ -699,6 +866,11 @@ void app_main(void)
     send_line(ready);
 
     s_fd_ok = fd_init(CAM_W, CAM_H);
+    {
+        batt_info_t b = batt_read();   // batt probe
+        ESP_LOGI(TAG, "batt: ok=%d chip=0x%02x status=0x%02x present=%d vbus=%d mv=%u pct=%d%%",
+                 b.ok, b.chip_id, b.status1, b.present, b.vbus, b.mv, batt_percent(b.mv));
+    }
     ESP_LOGI(TAG, "on-device face detect: %s", s_fd_ok ? "enabled" : "unavailable");
     send_line(s_fd_ok ? "{\"ev\":\"detect\",\"mode\":\"on_device\"}"
                       : "{\"ev\":\"detect\",\"mode\":\"off\"}");
@@ -729,22 +901,6 @@ void app_main(void)
                  dt ? (1000.0f * got / dt) : 0.0f);
     }
 
-    if (cam_err == ESP_OK) {
-        // What can we tune on this sensor? (exposure / gain / white balance ...)
-        for (uint32_t id = V4L2_CID_BASE; id < V4L2_CID_LASTP1; id++) {
-            struct v4l2_queryctrl q = {0};
-            q.id = id;
-            if (ioctl(s_vfd, VIDIOC_QUERYCTRL, &q) != 0) {
-                continue;
-            }
-            struct v4l2_control c = {0};
-            c.id = id;
-            int cur = (ioctl(s_vfd, VIDIOC_G_CTRL, &c) == 0) ? c.value : -99999;
-            ESP_LOGI(TAG, "CAM CTL id=0x%08x min=%d max=%d step=%d def=%d cur=%d",
-                     (unsigned)id, q.minimum, q.maximum, q.step, q.default_value, cur);
-        }
-    }
-
     if (cam_err != ESP_OK) {
         set_status("camera error", "check GC0308 / esp_video", 0xff5555);
         send_line("{\"ev\":\"error\",\"code\":\"cam\",\"msg\":\"camera init failed\"}");
@@ -753,10 +909,27 @@ void app_main(void)
         send_line("{\"ev\":\"camera\",\"format\":\"RGB565\",\"w\":320,\"h\":240}");
     }
 
+    // Boot chat is over: stay quiet unless something goes wrong. The admin tool
+    // can re-enable verbose logging with {"cmd":"log","on":true}.
+    esp_log_level_set(TAG, ESP_LOG_WARN);
+    s_last_rx_ms = now_ms();   // give the PC LINK_TIMEOUT_MS to show up
+
     while (true) {
         if (s_vfd < 0) {
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
+        }
+
+        // ---- link watchdog: no admin tool -> standby, stop capturing ----
+        if (now_ms() - s_last_rx_ms > LINK_TIMEOUT_MS) {
+            if (!s_standby) {
+                standby_enter();
+            }
+            vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
+        }
+        if (s_standby) {
+            standby_exit();
         }
         if (s_last_capture && now_ms() - s_last_capture < CAPTURE_INTERVAL_MS) {
             vTaskDelay(pdMS_TO_TICKS(20));
@@ -765,15 +938,11 @@ void app_main(void)
         s_last_capture = now_ms();
 
         uint32_t t_cycle = now_ms();
-        static int idle_count;
-        s_force_send = (s_fd_gate && s_fd_ok && ++idle_count % 5 == 0);
+        s_force_send = false;   // the gate means what it says: no face, no frame
         uint8_t *jpg = NULL;
         uint32_t t_grab0 = now_ms();
         uint32_t len = camera_grab(&jpg);
-        if (len > 0) {
-            idle_count = 0;
-        }
-        ESP_LOGI(TAG, "grab %lu ms len=%lu", (unsigned long)(now_ms() - t_grab0), (unsigned long)len);
+        ESP_LOGD(TAG, "grab %lu ms len=%lu", (unsigned long)(now_ms() - t_grab0), (unsigned long)len);
         if (!len) {
             if (s_fd_ok) {
                 set_status("waiting", "stand in front", 0x8899aa);
@@ -787,12 +956,10 @@ void app_main(void)
         uint16_t seq = ++s_seq;
         char line1[48];
         snprintf(line1, sizeof(line1), "sent #%u (%lu B)", seq, (unsigned long)len);
-        ESP_LOGI(TAG, "[ui] before set_status");
         set_status("recognising", line1, 0xffffff);
-        ESP_LOGI(TAG, "[ui] after set_status");
         uint32_t t_send0 = now_ms();
         send_frame(seq, jpg, len);
-        ESP_LOGI(TAG, "send %lu ms", (unsigned long)(now_ms() - t_send0));
+        ESP_LOGD(TAG, "send %lu ms", (unsigned long)(now_ms() - t_send0));
 
         char status[32] = {0};
         long staff_id = -1;
@@ -802,7 +969,7 @@ void app_main(void)
             snprintf(status, sizeof(status), "%s", s_result.status);
             staff_id = s_result.staff_id;
         }
-        ESP_LOGI(TAG, "wait %lu ms -> status='%s'", (unsigned long)(now_ms() - t_wait0), status);
+        ESP_LOGD(TAG, "wait %lu ms -> status='%s'", (unsigned long)(now_ms() - t_wait0), status);
         if (!got_result) {
             set_status("timeout", "no result from PC", 0xffaa33);
             continue;
@@ -833,17 +1000,28 @@ void app_main(void)
             set_status(strcmp(status, "unknown") == 0 ? "unknown" : "no face",
                        "not handled on site", 0x8899aa);
         }
-        ESP_LOGI(TAG, "cycle %lu ms", (unsigned long)(now_ms() - t_cycle));
+        ESP_LOGD(TAG, "cycle %lu ms", (unsigned long)(now_ms() - t_cycle));
         uint32_t t_pause = now_ms();
+        static uint32_t last_batt;
+        if (now_ms() - last_batt > 30000) {
+            last_batt = now_ms();
+            batt_info_t b = batt_read();
+            if (b.ok) {
+                char j[96];
+                snprintf(j, sizeof(j), "{\"ev\":\"batt\",\"mv\":%u,\"pct\":%d,\"chg\":%d}",
+                         b.mv, batt_percent(b.mv), b.vbus ? 1 : 0);
+                send_line(j);
+            }
+        }
+
         static uint32_t last_report;
         if (now_ms() - last_report > 5000) {
             last_report = now_ms();
             ESP_LOGI(TAG, "ui updates=%lu preview draws=%lu",
                      (unsigned long)s_ui_updates, (unsigned long)s_preview_draws);
         }
-        vTaskDelay(pdMS_TO_TICKS(LOOP_PAUSE_MS));
-        ESP_LOGI(TAG, "pause asked %d ms, took %lu ms", LOOP_PAUSE_MS,
-                 (unsigned long)(now_ms() - t_pause));
+        vTaskDelay(pdMS_TO_TICKS(IDLE_YIELD_MS));   // must actually yield
+        (void)t_pause;
     }
 }
 

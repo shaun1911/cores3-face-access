@@ -9,7 +9,11 @@
 
 M5Stack CoreS3 采集人脸 → Windows 管理端识别（AFS 库 402 人）→ 取 MES 站位/机种 →
 按本站许可判定该员工能否在本站作业 → 结果回传设备（绿底 OK / 红底 NG）。
-**功能链路已打通并实测；剩 3 个已知问题（见 §7）。**
+
+**管理端不在时设备自动待机**：8 s 收不到任何入站字节就停采集、黑屏显示 `STANDBY / PC offline`、
+背光降到 15%；收到任意字节立即唤醒并回 `{"ev":"wake"}`。
+
+**功能链路已打通并实测；固件版本 v2.0；剩 3 个已知问题（见 §7）。**
 
 ---
 
@@ -117,8 +121,9 @@ dotnet build F:\M5Stack\face-access\csharp\FaceAccessTool.sln -c Release
 Start-Process F:\M5Stack\face-access\csharp\FaceAccessTool\bin\Release\net48\FaceAccessTool.exe
 Get-Content F:\M5Stack\face-access\csharp\FaceAccessTool\bin\Release\net48\admin.log -Encoding UTF8
 
-# 固件编译（约 2 分钟）
-F:\M5Stack\tools\cores3.ps1 -Build -Project 'F:\M5Stack\face-access\firmware\core3_face_idf'
+# 固件编译（约 2 分钟；原来的 cores3.ps1 已不存在，用 IDF 自带环境脚本）
+cd F:\M5Stack\face-access\firmware\core3_face_idf
+. F:\M5Stack\tools\idf-env.ps1 ; idf.py build
 
 # 烧写（COM5；after hard-reset）
 $py="C:\Users\sean8\.espressif\python_env\idf6.1_py3.13_env\Scripts\python.exe"
@@ -129,6 +134,9 @@ cd F:\M5Stack\face-access\firmware\core3_face_idf\build
 
 # 设备日志（先关管理端）
 cd F:\M5Stack\face-access; python tools\log_dump.py COM5 10
+
+# 待机验收（管理端关闭状态跑）：静默应 0 帧，ping 后应收到 wake 且帧恢复
+python tools\standby_test.py COM5
 
 # 数据库
 F:\M5Stack\tools\mariadb\mariadb-11.4.14-winx64\bin\mysql.exe --no-defaults -h 127.0.0.1 -P 3307 -u root afs2 -e "SELECT COUNT(*) FROM t_staff;"
@@ -147,7 +155,8 @@ python tools\gap_rule_study.py
 - 已排除：LVGL 缓冲已在内部 RAM（BSP 默认 `buff_spiram=false`）、无人时零重绘（状态去重已加）。
 - 结论方向：相机 DVP 采集/PSRAM 写入与显示刷新的资源争用或供电/EMI。
 - 建议路线：① 空闲时完全关闭相机（触摸唤醒）；② 降低 XCLK/帧率验证是否减轻。
-- 现状：**未解决**，但"通过后暂停 30 分钟"期间相机停采，屏幕是静的。
+- 现状：**未解决**，但已缓解三层：① 管理端不在时自动待机（相机全停）；② 识别通过后暂停 30 分钟；③ 预览刷新节流为每 2 帧一次。
+  现在只有"正在识别"的那几秒仍可能看到轻微闪烁。
 
 ### 7.2 端侧人脸检测返回 0（ESP-DL）
 - 现象：`fd_detect()` 恒 0；同一帧 PC 的 YuNet 检出 0.93。
@@ -187,6 +196,9 @@ python tools\gap_rule_study.py
 | 模型注册名 | `FbsLoader: Model ... is not found` | 名字必须与 `.espdl` 文件名完全一致，含后缀 |
 | 管理端编译锁文件 | `MSB3027 文件锁定` | 先 `Stop-Process FaceAccessTool` 再 build |
 | 串口号漂移 | COM5 变其他 | 顶栏刷新串口；`App.config` 的 `Port` |
+| `vTaskDelay(0)` 不切换任务 | 空闲时 IDLE 饿死、看门狗告警 | 让出 CPU 要用 `vTaskDelay(1)` 或 `taskYIELD()` |
+| 串口写入非原子 | 读线程的 JSON 回包插进帧头与负载之间 → PC 端 CRC 错 | 所有写串口的地方共用一把 `s_tx_lock` |
+| `git` 的 stderr 触发 PowerShell NativeCommandError | `idf.py build` 看起来失败，其实成功 | `cmd /c "idf.py build > build\build_last.log 2>&1"` 再看日志 |
 
 ---
 

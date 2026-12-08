@@ -48,6 +48,7 @@ namespace FaceAccessTool
         private Dictionary<long, bool> _authorized = new Dictionary<long, bool>();
 
         private SerialLink _link;
+        private System.Windows.Forms.Timer _heartbeat;   // keeps the device out of standby
         private Thread _worker;
         private volatile bool _running;
 
@@ -65,7 +66,7 @@ namespace FaceAccessTool
         private Button _btnMesQuery;
         private Label _lbMes, _lbModel;
         private Label _lbGallery, _lbStatus, _lbStaff, _lbSim, _lbName;
-        private Label _lbSkill, _lbSkillDetail, _lbConn, _lbPermitInfo;
+        private Label _lbSkill, _lbSkillDetail, _lbConn, _lbPermitInfo, _lbBatt;
         private DataGridView _gridPermits;
         private Skill.SkillGate _skill;
         private Skill.SkillResult _lastSkill;
@@ -161,6 +162,8 @@ namespace FaceAccessTool
             dFlow.Controls.Add(_btnPolicy);
             dFlow.Controls.Add(btnResume);
             dFlow.Controls.Add(_lbConn);
+            _lbBatt = new Label { Text = "电量 —", AutoSize = true, Margin = new Padding(10, 7, 0, 0), Font = UiFont(10F), ForeColor = Color.FromArgb(0x33, 0x3A, 0x44) };
+            dFlow.Controls.Add(_lbBatt);
             deviceBar.Controls.Add(dFlow);
             header.Controls.Add(deviceBar, 1, 0);
             root.Controls.Add(header, 0, 0);
@@ -476,6 +479,7 @@ namespace FaceAccessTool
                 _worker.Start();
                 _btnConnect.Text = "断开";
                 _lbConn.Text = "已连接 " + _cbPort.SelectedItem;
+                StartHeartbeat();
                 _lbConn.ForeColor = Color.FromArgb(0x1A, 0x7F, 0x37);
                 Log("已连接 " + _cbPort.SelectedItem + "，等待设备推图");
                 SendPolicy();   // tell the device how long to pause after a pass
@@ -491,6 +495,7 @@ namespace FaceAccessTool
             _running = false;
             _worker = null;
             if (_link != null) { _link.Dispose(); _link = null; }
+            StopHeartbeat();
             _btnConnect.Text = "连接";
             _lbConn.Text = "未连接";
             _lbConn.ForeColor = Color.Firebrick;
@@ -531,6 +536,21 @@ namespace FaceAccessTool
             else if (ev == "camera")
                 Log("摄像头就绪: " + payload.Value<string>("format") +
                     " " + payload.Value<string>("w") + "x" + payload.Value<string>("h"));
+            else if (ev == "wake")
+                Log("设备已从待机唤醒");
+            else if (ev == "batt")
+            {
+                int mv = payload.Value<int?>("mv") ?? 0;
+                int pct = payload.Value<int?>("pct") ?? 0;
+                bool chg = (payload.Value<int?>("chg") ?? 0) != 0;
+                Invoke(new Action(() =>
+                {
+                    _lbBatt.Text = "电量 " + pct + "% · " + (mv / 1000.0).ToString("F2") + "V" +
+                                   (chg ? " 充电中" : "");
+                    _lbBatt.ForeColor = pct <= 15 ? Color.Firebrick : Color.FromArgb(0x1A, 0x7F, 0x37);
+                }));
+                Log("设备电量: " + pct + "% (" + mv + " mV)" + (chg ? " 充电中" : ""));
+            }
             else if (ev == "policy")
                 Log("设备已确认策略：通过后暂停 " + payload.Value<int>("pause_min") + " 分钟");
             else
@@ -814,6 +834,35 @@ namespace FaceAccessTool
         
 
 
+
+        /// <summary>
+        /// The device goes to standby after 8 s without inbound traffic. A 3 s ping
+        /// keeps it awake while this tool is running; when the tool closes, the
+        /// device stops capturing and dims on its own.
+        /// </summary>
+        private void StartHeartbeat()
+        {
+            StopHeartbeat();
+            _heartbeat = new System.Windows.Forms.Timer { Interval = 3000 };
+            _heartbeat.Tick += (s, e) => SendRaw("{\"cmd\":\"ping\"}");
+            _heartbeat.Start();
+        }
+
+        private void StopHeartbeat()
+        {
+            if (_heartbeat == null) return;
+            _heartbeat.Stop();
+            _heartbeat.Dispose();
+            _heartbeat = null;
+        }
+
+        /// <summary>Best-effort single JSON line to the device.</summary>
+        private void SendRaw(string json)
+        {
+            if (_link == null) return;
+            try { _link.Write(System.Text.Encoding.UTF8.GetBytes(json + "\n")); }
+            catch { /* device unplugged: the reader thread will report it */ }
+        }
 
         /// <summary>Push the "pause after pass" policy to the device.</summary>
         private void SendPolicy()

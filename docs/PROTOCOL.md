@@ -48,13 +48,30 @@
 
 | 方向 | 报文 | 说明 |
 |---|---|---|
-| 设备→PC | `{"ev":"ready","fw":"0.1","serial":"CORE3-0001","mac":"7c:4f:ad:…","uid":""}` | 上电就绪 |
+| 设备→PC | `{"ev":"ready","fw":"2.0","serial":"CORE3-AFAE8C","mac":"7c:4f:ad:…"}` | 上电就绪 |
+| 设备→PC | `{"ev":"wake"}` | 从待机唤醒（收到第一字节时发送） |
+| 设备→PC | `{"ev":"batt","mv":4057,"pct":92,"chg":1}` | 每 30 s 上报电量（`chg=1` 表示 USB 在位） |
 | 设备→PC | `{"ev":"error","code":"cam","msg":"camera init failed"}` | 自检失败 |
-| PC→设备 | `{"cmd":"ping"}` / 回 `{"ev":"pong"}` | 探活 |
-| PC→设备 | `{"cmd":"set_policy","threshold":0.55}` | 阈值只用于设备端显示提示，判定以 PC 为准 |
+| PC→设备 | `{"cmd":"ping"}` / 回 `{"ev":"pong"}` | 探活（同时把设备从待机唤醒） |
+| PC→设备 | `{"cmd":"policy","pause_min":30}` / 回 `{"ev":"policy","pause_min":30}` | 识别通过后暂停采集的分钟数（0–1440，0 按 3 s 处理） |
+| PC→设备 | `{"cmd":"resume"}` | 立即结束"通过后暂停" |
+| PC→设备 | `{"cmd":"gate","on_device":true}` | 要求设备端人脸检测**有人脸才发帧**（默认关闭） |
+| PC→设备 | `{"cmd":"log","on":true}` / 回 `{"ev":"log","level":"info"}` | 打开/关闭详细日志（默认 WARN） |
+| PC→设备 | `{"cmd":"capture"}` | 跳过 2 s 采集间隔，立刻再拍一帧 |
 | PC→设备 | `{"cmd":"reboot"}` | 重启 |
 
-旧版的 `info` / `provision` 命令保留（设备调试用），但**这套本地部署不再需要设备 ID 与令牌**——设备身份对 PC 没有意义。
+## 4.1 待机（standby）
+
+管理端每 **3 s** 发一次 `{"cmd":"ping"}`。设备侧：
+
+| 条件 | 行为 |
+|---|---|
+| 连续 **8 s** 没有任何入站字节 | 进入待机：**停止采集**、隐藏画面、显示 `STANDBY / PC offline`、背光降到 15% |
+| 收到任意入站字节 | 退出待机：背光恢复、显示「请看这里」、回 `{"ev":"wake"}` |
+
+待机只停相机与显示，USB 读任务一直在跑，所以下一条命令立刻能唤醒。
+`tools/standby_test.py COM5` 可自动验收：静默 4 s 应 0 帧 → ping 后应收到 wake + 帧恢复。
+
 
 ## 5. 时序预算（实测 + 估算）
 

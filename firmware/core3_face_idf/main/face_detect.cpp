@@ -7,9 +7,13 @@
 // so we expand to RGB888 ourselves and hand over a plain RGB888 image.
 #include <cstdint>
 #include <cstring>
+#include <new>
+#include "esp_log.h"
 
 #include "human_face_detect.hpp"
 #include "dl_image.hpp"
+
+#define FD_MIN_INTERNAL_FREE (96 * 1024)   // detector needs a few tens of KB
 
 namespace {
 human_face_detect::MSRMNP *s_det = nullptr;
@@ -31,8 +35,20 @@ extern "C" bool fd_init(int width, int height)
         return false;
     }
     // Model names are the .espdl file names as packed by the component.
-    s_det = new human_face_detect::MSRMNP("human_face_detect_msr_s8_v1.espdl", 0.5f, 0.5f,
-                                          "human_face_detect_mnp_s8_v1.espdl", 0.5f, 0.5f);
+    // C++ exceptions are disabled on this target, so a failed allocation would
+    // abort the device. Check the heap first and use nothrow as a second guard.
+    const size_t internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    if (internal_free < FD_MIN_INTERNAL_FREE) {
+        ESP_LOGW("fd", "skip detector: only %u bytes of internal RAM", (unsigned)internal_free);
+        return false;
+    }
+    s_det = new (std::nothrow) human_face_detect::MSRMNP(
+        "human_face_detect_msr_s8_v1.espdl", 0.5f, 0.5f,
+        "human_face_detect_mnp_s8_v1.espdl", 0.5f, 0.5f);
+    if (!s_det) {
+        ESP_LOGW("fd", "detector construction failed (out of memory)");
+        return false;
+    }
     return s_det != nullptr;
 }
 
