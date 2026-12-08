@@ -1,65 +1,147 @@
-# 人脸门禁 + 当站技能核验（CoreS3 + Windows 管理端）
+# Face-recognition access terminal with station-skill check
 
-M5Stack CoreS3 采集人脸 → Windows 管理端识别 → 查 AFS 人员 → 问 MES 站位/机种 →
-一次性拉取本站许可 → 本地判定该员工是否具备**当站作业技能** → 结果回传设备（绿 OK / 红 NG）。
+> A CoreS3 (ESP32-S3) terminal captures a face; a Windows admin tool recognises it,
+> looks up the employee, asks MES for the station's model type, verifies the employee
+> holds a **permit for that station**, and answers the terminal with a green **OK** or a
+> red **NG**. The terminal only captures and displays — all recognition and networking
+> happen on the PC.
 
-> 设备只负责拍照与显示；识别、判定、联网全部在管理端完成。
->
-> **接手/换人开发请先读 [docs/HANDOFF.md](docs/HANDOFF.md)**（现状、实测数据、已知问题、踩坑清单、常用命令）。
+<p>
+<b>Stack</b>: ESP-IDF 6.1 · ESP-DL / YOLOX-nano face detect · GC0308 · LVGL 9 ·
+.NET Framework 4.8 WinForms · YuNet + ArcFace (ONNX Runtime) · MySQL/MariaDB
+</p>
+
+## 它解决什么问题
+
+车间门禁只能证明"这个人是谁"，但真正要拦的是"**这个人能不能干这个站的活**"。
+本项目的判定链是：
+
+```
+人脸 → StaffID → 站位描述 + 机种(modeltype) → 本站许可表 → 该员工是否具备当站技能
+```
+
+- 设备端：只拍照、只显示（黄字「请看这里」/ 竖排状态 / 整屏绿 OK / 整屏红 NG）
+- 管理端：识别、MES 查询、许可判定、审计日志
+- 管理端不在线时设备**自动待机**（停采集、黑屏、背光 15%），收到命令立即唤醒
+
+## 架构
+
+```
+ CoreS3 (ESP32-S3)                    Windows admin tool                外部系统
+ ─────────────────                    ──────────────────                ────────
+ GC0308 320x240 RGB565
+   │ JPEG q80 (~8-11 KB)
+   │ "FIMG" | len | seq | jpeg | crc32
+   └──── USB-CDC ──────────────────►  YuNet detect
+                                       → 5-pt align 112x112
+                                       → ArcFace 512-d
+                                       → cosine vs local face DB
+                                            │
+                                            ├─► MES: 站位描述(启动一次)
+                                            │        活动工单机种(每次核验)
+                                            └─► 许可表: 本站许可(启动拉取)
+                                                 → 该 StaffID 在名单且未过期？
+   ◄──── JSON verdict ──────────────────────┘
+   LVGL: 请看这里 / 识别中 / 绿 OK / 红 NG
+```
 
 ## 目录
 
 ```
 face-access/
 ├── csharp/
-│   ├── FaceAccessTool.sln           Visual Studio 解决方案
-│   └── FaceAccessTool/              管理端（WinForms / .NET Framework 4.8）
-│       ├── MainForm.cs              当站核验 / 识别记录 / 本站许可 / 人员与授权 / 日志
-│       ├── FaceEngine.cs            YuNet 检测 + ArcFace 特征
-│       ├── Db.cs                    AFS 数据库（只读）
-│       ├── SerialLink.cs / Protocol.cs   CoreS3 串口协议
-│       ├── Mes/                     MES 对接（Mock / Live，站位信息 + 活动工单机种）
-│       └── Skill/                   许可/技能判定（Permits 一次拉取 / Api 逐次询问）
+│   ├── FaceAccessTool.sln              Visual Studio solution (x64)
+│   ├── run.ps1                         build + launch (correct output path)
+│   └── FaceAccessTool/
+│       ├── MainForm.cs                 当站核验 / 识别记录 / 本站许可 / 人员与授权 / 日志
+│       ├── FaceEngine.cs               YuNet + ArcFace + 自定义相似变换
+│       ├── Db.cs                       只读人脸库访问
+│       ├── SerialLink.cs / Protocol.cs 串口链（FIMG 帧 / JSON 控制）
+│       ├── Mes/                        MES 对接（Mock / Live）
+│       └── Skill/                      许可判定（一次拉取 / 逐次 API）
 ├── firmware/
-│   ├── core3_face_idf/              ESP-IDF 工程（CoreS3 相机 + JPEG + USB-CDC + LVGL）
-│   └── core3_face/core3_face.ino    Arduino 早期尝试（相机不可用，留作记录）
-├── docs/
-│   ├── INTEGRATION.md               ★ 正式环境对接说明（MES / 许可 API / 配置总表）
-│   ├── SPEC.md / FIRMWARE.md / PROTOCOL.md / CSHARP.md / AFS-DATA.md
-└── tools/                           标定与诊断脚本（阈值研究、设备日志、画面分析）
+│   ├── core3_face_idf/                 ESP-IDF 工程（相机 + JPEG + USB-CDC + LVGL）
+│   │   ├── main/main.c                 采集/发送/显示状态机 + 待机
+│   │   ├── main/battery.c              AXP2101 电量
+│   │   ├── main/face_detect.cpp        ESP-DL 人脸检测封装
+│   │   └── main/font_*.c               lv_font_conv 生成的 CJK / OK-NG 字形
+│   └── core3_face/core3_face.ino       Arduino 早期尝试（相机不可用，留档）
+├── docs/                               SPEC / PROTOCOL / FIRMWARE / CSHARP / AFS-DATA
+│                                       INTEGRATION（对接）/ MIGRATION（换机）/ HANDOFF（交接）
+├── tools/                              标定与诊断脚本（阈值研究、日志抓取、待机验收）
+├── tests/                              端到端与冒烟测试脚本（Python）
+├── server/                             AFS 数据导入与离线评估脚本
+└── tool/                               设备模拟器 / 协议小工具
 ```
 
 ## 关键设计
 
-- **识别**：YuNet 检测 → 5 点对齐 → ArcFace(512d) → 与 AFS 证件照/现场照比 cosine
-- **判定**：绝对分 ≥ 0.45 **且** 与第二名差距 ≥ 0.13 **且** 最近 3 帧中 2 帧命中
-  （实测：本人 0.59~0.66 / 差 0.19~0.28；278 个冒充者差距从未超过 0.109）
-- **正面门控**：偏航角 ≤ 0.18、人脸宽 ≥ 70px、置信 ≥ 0.8、脸不能切边
-- **待机**：管理端 3 s 心跳；8 s 无入站自动停采集、黑屏 STANDBY、背光 15%，收到命令即唤醒
-- **MES 时序**：站位描述启动取一次；`modeltype` 每次开始核验取一次
-- **许可策略**：启动时一次性拉"本站许可"，核验只查内存表（`SkillSource=Permits`）
+| 主题 | 做法 | 实测依据 |
+|---|---|---|
+| 识别 | YuNet 检测 → 5 点对齐 → ArcFace 512 维 → cosine | 本人 0.59–0.66 |
+| 判定 | 绝对分 ≥ 0.45 **且** 与第二名差距 ≥ 0.13 **且** 最近 3 帧 2 帧命中 | 冒充者差距最大 0.109，本人 p10 = 0.113 |
+| 正面门控 | 偏航 ≤ 0.18、脸宽 ≥ 70px、置信 ≥ 0.8、不切边 | 侧脸/远景不参与判定 |
+| 许可 | 启动一次性拉"本站许可"，核验只查内存表 | 核验 0 次网络请求 |
+| MES 时序 | 站位描述启动一次；modeltype 每次核验一次 | 换工单自然跟上 |
+| 待机 | 管理端 3 s 心跳，8 s 无入站 → 停采集 + 黑屏 + 背光 15% | `tools/standby_test.py` 自动验收 |
+| 设备 UI | 2×2「请看这里」/ 竖排状态 / 绿 OK / 红 NG | 中文用 3 个按需生成的字库（~170 KB 总） |
+
+协议细节见 [`docs/PROTOCOL.md`](docs/PROTOCOL.md)，对接与配置见
+[`docs/INTEGRATION.md`](docs/INTEGRATION.md)，换机/交接见
+[`docs/MIGRATION.md`](docs/MIGRATION.md) 与 [`docs/HANDOFF.md`](docs/HANDOFF.md)。
 
 ## 构建
 
-```powershell
-# 管理端（sln 是 x64，产物在 bin/x64/Release/net48，用 run.ps1 免得跑错旧 exe）
-.\csharp\run.ps1
+**管理端**（.NET SDK 8 可编 net48 工程；产物在 `bin/x64/Release/net48`）
 
-# 固件（需要 ESP-IDF 6.1.1）
-cd firmware/core3_face_idf && idf.py -p COM5 build flash
+```powershell
+.\csharp\run.ps1                # 构建并启动（推荐）
 ```
 
-## 仓库里**没有**的东西（按需自行获取）
+**固件**（ESP-IDF 6.1.1；CoreS3 = ESP32-S3 / 16 MB flash / **8 MB QUAD PSRAM**）
 
-| 内容 | 说明 |
-|---|---|
-| AFS 数据库与导出（`data/*.sql`、`*.db`） | 含员工姓名/工号/人脸照片，禁止入库 |
-| 现场采集画面（`data/admin_frames` 等） | 同上 |
-| `MES_HAI.dll` 及依赖 | 由 MES 团队下发，授权不允许二次分发 |
-| 人脸模型 `models/*.onnx` | 见 `models/README.md`（授权需自行确认） |
-| 固件构建产物、LVGL 组件 | `build/`、`managed_components/` 由构建生成 |
+```powershell
+cd firmware/core3_face_idf
+# 若 MES SDK 不在默认路径：-p:MesSdkDir=... 只影响管理端
+idf.py set-target esp32s3
+idf.py -p COM5 build flash monitor
+```
+
+烧写要点：PSRAM 必须是 `CONFIG_SPIRAM_MODE_QUAD`（写成 OCT 会无限重启）；
+ESP-DL 模型会把固件推到 ~2.5 MB，所以 `partitions.csv` 的 app 分区是 6 MB。
 
 ## 配置
 
-全部在 `csharp/FaceAccessTool/App.config`，逐项说明见 [`docs/INTEGRATION.md`](docs/INTEGRATION.md)。
-没有服务器时可以整条链路离线跑：`MesMode=Mock`、`SkillSource=Permits`、`PermitMockStaffIds=<你的StaffID>`。
+全部集中在 `csharp/FaceAccessTool/App.config`，逐项说明见 `docs/INTEGRATION.md`。
+没有服务器时可以整条链路离线跑：
+
+```xml
+<add key="MesMode" value="Mock" />            <!-- 站位/机种用模拟数据 -->
+<add key="SkillSource" value="Permits" />     <!-- 许可名单在本地判定 -->
+<add key="PermitMockStaffIds" value="10001" /> <!-- 演示用 StaffID -->
+```
+
+## 仓库里**没有**的东西
+
+| 内容 | 原因 |
+|---|---|
+| 数据库与导出（`data/*.sql`、`*.db`） | 含员工姓名 / 工号 / 人脸照片，属个人信息，不入库 |
+| 现场采集画面（`data/admin_frames` 等） | 同上 |
+| 厂商 MES SDK（`MES_HAI*.dll` 等） | 第三方专有软件，不允许再分发；需向供应商获取 |
+| 人脸模型 `models/*.onnx` | 权重授权需自行确认，见 [`models/README.md`](models/README.md) |
+| 固件构建产物 / 依赖组件 | `build/`、`managed_components/` 由构建生成 |
+
+## 已知限制
+
+| 问题 | 现状 |
+|---|---|
+| 屏幕闪烁 | 仅在"正在识别人"的几秒内可见；待机与通过后暂停期间相机全停，屏幕静止。需在实物前试 LVGL DIRECT 渲染模式 |
+| 端侧人脸检测 | ESP-DL 在设备上返回 0（PC 端同一帧检出 0.93），故 "无人脸不传输" 默认关闭 |
+| 延迟 | 暗光下相机自动曝光把帧率压到 0.5–7 fps，单帧延迟可到 ~2 s |
+| 识别鲁棒性 | 许可判定依赖名单新鲜度；撤销最快在下次拉取时生效 |
+
+## 合规与隐私
+
+- 本仓库**不含**任何真人照片或员工数据；`data/`、`samples/` 均在 `.gitignore` 中。
+- 实际部署涉及人脸生物特征，请按当地个人信息保护法规取得告知与同意，并限制数据留存。
+- 仓库未随附任何许可证文件；未经作者许可，不构成对第三方使用的授权。

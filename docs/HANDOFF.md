@@ -26,11 +26,12 @@ M5Stack CoreS3 采集人脸 → Windows 管理端识别（AFS 库 402 人）→ 
 | ESP-IDF | `F:\M5Stack\tools\esp-idf-6.1.1`（6.1.1），构建脚本 `F:\M5Stack\tools\cores3.ps1` |
 | MariaDB | 便携版 `F:\M5Stack\tools\mariadb`，**端口 3307**，root 无密码，库 `afs2`（另有 `afs`） |
 | MES SDK | `F:\M5Stack\MES_HAI_5.0.4.104\net462`（专有，不随仓库分发） |
-| 仓库 | https://github.com/shaun1911/cores3-face-access （**私有**，main 分支） |
+| 仓库 | https://github.com/shaun1911/cores3-face-access （**公开**，main 分支） |
 | 迁移包 | `F:\M5Stack\face-access\dist\*.zip`（源码 0.3MB / 资产 160MB，资产含数据库与 SDK，**禁止外传**） |
 
-> 凭据：本机 Git Credential Manager 已缓存 GitHub 账号 `shaun1911`。
+> 凭据：本机 Git Credential Manager 已缓存 GitHub 账号（`git credential fill` 可取用）。
 > **不要**把 token 打印到终端或写进文件。
+> 仓库是公开的：提交前先 `git status` 确认没有把 `data/`、模型、MES SDK 带进去。
 
 ---
 
