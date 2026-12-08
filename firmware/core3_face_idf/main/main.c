@@ -63,7 +63,6 @@ static uint32_t s_jpg_cap;
 static uint32_t s_pixfmt;
 
 static lv_obj_t *s_status;
-static lv_obj_t *s_detail;
 static uint16_t s_seq;
 static uint32_t s_last_capture;
 
@@ -79,7 +78,6 @@ extern int fd_detect(const uint8_t *rgb565_be, int w, int h,
 static bool s_fd_ok;
 static int s_faces;        // faces seen in the latest frame
 static int s_face_w;       // widest face in the latest frame
-static bool s_force_send;  // debug: send even when no face was detected
 static bool s_fd_gate;     // true = only transmit when the on-device detector sees a face
 
 static uint8_t *s_banner;
@@ -514,12 +512,11 @@ static uint32_t camera_grab(uint8_t **out)
         int fw = 0, fh = 0, cx = 0, cy = 0;
         s_faces = fd_detect(s_buf[buf.index], CAM_W, CAM_H, &score, &fw, &fh, &cx, &cy);
         s_face_w = fw;
-        if (s_fd_gate && s_faces <= 0 && !s_force_send) {
+        if (s_faces <= 0) {
             ioctl(s_vfd, VIDIOC_QBUF, &buf);
             return 0;               // nothing in front: do not transmit
         }
-        ESP_LOGI(TAG, "face %d score=%.2f w=%d%s", s_faces, score, fw,
-                 s_force_send ? " (debug frame)" : "");
+        ESP_LOGD(TAG, "face %d score=%.2f w=%d", s_faces, score, fw);
     }
 
     // Live preview: a full-screen 153 KB invalidate per frame is what makes the
@@ -938,7 +935,6 @@ void app_main(void)
         s_last_capture = now_ms();
 
         uint32_t t_cycle = now_ms();
-        s_force_send = false;   // the gate means what it says: no face, no frame
         uint8_t *jpg = NULL;
         uint32_t t_grab0 = now_ms();
         uint32_t len = camera_grab(&jpg);
