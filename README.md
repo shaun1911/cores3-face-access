@@ -7,8 +7,8 @@
 > happen on the PC.
 
 <p>
-<b>Stack</b>: ESP-IDF 6.1 · ESP-DL / YOLOX-nano face detect · GC0308 · LVGL 9 ·
-.NET Framework 4.8 WinForms · YuNet + ArcFace (ONNX Runtime) · MySQL/MariaDB
+<b>Stack</b>: ESP-IDF 6.1 · ESP-DL human_face_detect (MSR+MNP, int8) · GC0308 · LVGL 9 ·
+.NET Framework 4.8 WinForms · YuNet + MobileFaceNet/ArcFace 512-d (ONNX Runtime) · MySQL/MariaDB
 </p>
 
 ## 它解决什么问题
@@ -78,13 +78,13 @@ face-access/
 
 | 主题 | 做法 | 实测依据 |
 |---|---|---|
-| 识别 | YuNet 检测 → 5 点对齐 → ArcFace 512 维 → cosine | 本人 0.59–0.66 |
+| 识别 | YuNet 检测 → 5 点对齐 → MobileFaceNet(ArcFace) 512 维 → cosine | 本人 0.59–0.66 |
 | 判定 | 绝对分 ≥ 0.45 **且** 与第二名差距 ≥ 0.13 **且** 最近 3 帧 2 帧命中 | 冒充者差距最大 0.109，本人 p10 = 0.113 |
 | 正面门控 | 偏航 ≤ 0.18、脸宽 ≥ 70px、置信 ≥ 0.8、不切边 | 侧脸/远景不参与判定 |
 | 许可 | 启动一次性拉"本站许可"，核验只查内存表 | 核验 0 次网络请求 |
 | MES 时序 | 站位描述启动一次；modeltype 每次核验一次 | 换工单自然跟上 |
 | 待机 | 管理端 3 s 心跳，8 s 无入站 → 停采集 + 黑屏 + 背光 15% | `tools/standby_test.py` 自动验收 |
-| 设备 UI | 2×2「请看这里」/ 竖排状态 / 绿 OK / 红 NG | 中文用 3 个按需生成的字库（~170 KB 总） |
+| 设备 UI | 2×2「请看这里」/ 竖排状态 / 绿 OK / 红 NG | 中文用 3 个按需生成的字库（24.6 + 113.6 + 130.6 KB，只含用到的字形） |
 
 协议细节见 [`docs/PROTOCOL.md`](docs/PROTOCOL.md)，对接与配置见
 [`docs/INTEGRATION.md`](docs/INTEGRATION.md)，换机/交接见
@@ -98,7 +98,11 @@ face-access/
 .\csharp\run.ps1                # 构建并启动（推荐）
 ```
 
-**固件**（ESP-IDF 6.1.1；CoreS3 = ESP32-S3 / 16 MB flash / **8 MB QUAD PSRAM**）
+**硬件**：M5Stack CoreS3（ESP32-S3 rev v0.2 / 16 MB flash / **8 MB QUAD PSRAM** /
+GC0308 摄像头 / ILI9342C 320×240 / AXP2101 电源管理）+ 电池底座（可选，用于读电量）
+
+**固件**（ESP-IDF 6.1.1；需要 `espressif/m5stack_core_s3` 4.1.0、`esp_video` 2.0.1、
+`esp_new_jpeg` 1.0.2、`esp-dl` 3.3.16、`human_face_detect` 0.5.3、LVGL 9.6）
 
 ```powershell
 cd firmware/core3_face_idf
