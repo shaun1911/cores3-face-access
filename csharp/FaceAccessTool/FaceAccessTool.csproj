@@ -1,0 +1,70 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <LangVersion>7.3</LangVersion>
+    <AssemblyName>FaceAccessTool</AssemblyName>
+    <RootNamespace>FaceAccessTool</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <UseWindowsForms>true</UseWindowsForms>
+    <!-- MES_HAI_5.0.4.104 SDK location; override with -p:MesSdkDir=... if it moves -->
+    <MesSdkDir Condition="'$(MesSdkDir)' == ''">F:\M5Stack\MES_HAI_5.0.4.104\net462</MesSdkDir>
+  </PropertyGroup>
+
+  <!-- net48 does not flow RID-specific native assets into the output folder by
+       default, so copy the OpenCV (cvextern) and onnxruntime natives next to the exe. -->
+  <Target Name="CopyNativeDeps" AfterTargets="Build">
+    <ItemGroup>
+      <NativeDlls Include="$(NuGetPackageRoot)emgu.cv.runtime.windows\4.11.0.5746\runtimes\win-x64\native\*.dll" />
+      <NativeDlls Include="$(NuGetPackageRoot)microsoft.ml.onnxruntime\1.17.3\runtimes\win-x64\native\*.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(NativeDlls)" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <!-- MES_HAI and its own dependencies (log4net / LogLibrary / MES.Tools.Identifiers)
+       must sit next to the exe; Newtonsoft comes from the package reference. -->
+  <Target Name="CopyMesSdk" AfterTargets="Build" Condition="Exists('$(MesSdkDir)')">
+    <ItemGroup>
+      <MesDlls Include="$(MesSdkDir)\MES_HAI.dll" />
+      <MesDlls Include="$(MesSdkDir)\MES.Tools.Identifiers.dll" />
+      <MesDlls Include="$(MesSdkDir)\LogLibrary.dll" />
+      <MesDlls Include="$(MesSdkDir)\log4net.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(MesDlls)" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <ItemGroup>
+    <PackageReference Include="Emgu.CV" Version="4.11.0.5746" />
+    <PackageReference Include="Emgu.CV.runtime.windows" Version="4.11.0.5746" />
+    <PackageReference Include="MySqlConnector" Version="2.4.0" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.17.3" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <Reference Include="System.IO.Ports" />
+    <Reference Include="System.Configuration" />
+    <Reference Include="System.Net.Http" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('$(MesSdkDir)\MES_HAI.dll')">
+    <Reference Include="MES_HAI">
+      <HintPath>$(MesSdkDir)\MES_HAI.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="MES.Tools.Identifiers">
+      <HintPath>$(MesSdkDir)\MES.Tools.Identifiers.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="LogLibrary">
+      <HintPath>$(MesSdkDir)\LogLibrary.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="log4net">
+      <HintPath>$(MesSdkDir)\log4net.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>
