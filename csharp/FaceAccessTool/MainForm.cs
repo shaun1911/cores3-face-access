@@ -538,6 +538,10 @@ namespace FaceAccessTool
                     " " + payload.Value<string>("w") + "x" + payload.Value<string>("h"));
             else if (ev == "wake")
                 Log("设备已从待机唤醒");
+            else if (ev == "pong")
+            {
+                // keepalive acknowledgement: intentionally silent
+            }
             else if (ev == "batt")
             {
                 int mv = payload.Value<int?>("mv") ?? 0;

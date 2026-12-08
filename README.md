@@ -42,8 +42,8 @@ face-access/
 ## 构建
 
 ```powershell
-# 管理端
-dotnet build csharp/FaceAccessTool.sln -c Release
+# 管理端（sln 是 x64，产物在 bin/x64/Release/net48，用 run.ps1 免得跑错旧 exe）
+.\csharp\run.ps1
 
 # 固件（需要 ESP-IDF 6.1.1）
 cd firmware/core3_face_idf && idf.py -p COM5 build flash

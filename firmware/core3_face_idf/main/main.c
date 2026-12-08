@@ -794,6 +794,7 @@ static void usb_reader_task(void *arg)
 void app_main(void)
 {
     ESP_LOGI(TAG, "face-access firmware %s", FW);
+    ESP_LOGW(TAG, "reset reason: %d (esp_reset_reason)", (int)esp_reset_reason());
 
     ESP_LOGI(TAG, "display: starting");
     lv_display_t *disp = bsp_display_start();

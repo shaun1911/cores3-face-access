@@ -91,19 +91,27 @@ RESULT silent=True wake=True frames=True
 
 ---
 
-## 五、2 分钟验收（你早上可以这样确认）
+## 五、过程中额外发现并修掉的两个问题
+
+| 问题 | 根因 | 处理 |
+|---|---|---|
+| 管理端"看起来改了没生效" | `dotnet build FaceAccessTool.sln` 输出到 **`bin\x64\Release\net48`**，而每次启动的是 `bin\Release\net48` 里的旧 exe（21:49 版本，没有心跳/wake） | 删除旧输出；新增 `csharp\run.ps1`（只启动 x64 路径并校验 exe 比源码新）；文档统一路径 |
+| 心跳的 `pong` 每 3 秒刷一条日志 | 未知事件走了兜底分支 | 加 `else if (ev == "pong") {}` 静默 |
+| 一度怀疑中文被双重编码 | 其实是控制台 GBK 渲染造成的假象；全仓扫描 **0 个 U+FFFD** | 未改动，仅确认 |
+
+## 六、2 分钟验收（你早上可以这样确认）
 
 ```powershell
 # 1. 关掉管理端，等 10 秒：设备应显示黑底 STANDBY / PC offline，背光变暗
 # 2. 启动管理端：设备应回到「请看这里」，日志出现「设备已从待机唤醒」
-Start-Process F:\M5Stack\face-access\csharp\FaceAccessTool\bin\Release\net48\FaceAccessTool.exe
+F:\M5Stack\face-access\csharp\run.ps1 -NoBuild
 # 3. 自动化回归：
 python F:\M5Stack\face-access\tools\standby_test.py COM5      # RESULT 三个 True
 ```
 
 ---
 
-## 六、改动文件
+## 七、改动文件
 
 - `firmware/core3_face_idf/main/main.c`（待机 + 全部修复，v2.0）
 - `firmware/core3_face_idf/main/face_detect.cpp`（nothrow + 内存预检）

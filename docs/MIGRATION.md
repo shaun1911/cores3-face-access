@@ -74,6 +74,8 @@ notepad csharp\FaceAccessTool\App.config
 
 # 5. 编译管理端
 dotnet build csharp\FaceAccessTool.sln -c Release
+#    输出在 csharp\FaceAccessTool\bin\x64\Release\net48\（sln 是 x64 平台）
+#    用 csharp\run.ps1 启动，避免跑到 bin\Release 下的旧 exe
 #   若 MES SDK 不在默认路径：
 dotnet build csharp\FaceAccessTool.sln -c Release -p:MesSdkDir="D:\mes\net462"
 

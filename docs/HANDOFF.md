@@ -118,8 +118,8 @@ firmware/core3_face_idf/
 # 编译管理端
 dotnet build F:\M5Stack\face-access\csharp\FaceAccessTool.sln -c Release
 # 运行（GUI 会被 Start-Process 拉起；看日志文件判断状态）
-Start-Process F:\M5Stack\face-access\csharp\FaceAccessTool\bin\Release\net48\FaceAccessTool.exe
-Get-Content F:\M5Stack\face-access\csharp\FaceAccessTool\bin\Release\net48\admin.log -Encoding UTF8
+csharp\run.ps1                 # builds + launches bin\x64\Release\net48 (the only valid location)
+Get-Content F:\M5Stack\face-access\csharp\FaceAccessTool\bin\x64\Release\net48\admin.log -Encoding UTF8
 
 # 固件编译（约 2 分钟；原来的 cores3.ps1 已不存在，用 IDF 自带环境脚本）
 cd F:\M5Stack\face-access\firmware\core3_face_idf
@@ -199,6 +199,7 @@ python tools\gap_rule_study.py
 | `vTaskDelay(0)` 不切换任务 | 空闲时 IDLE 饿死、看门狗告警 | 让出 CPU 要用 `vTaskDelay(1)` 或 `taskYIELD()` |
 | 串口写入非原子 | 读线程的 JSON 回包插进帧头与负载之间 → PC 端 CRC 错 | 所有写串口的地方共用一把 `s_tx_lock` |
 | `git` 的 stderr 触发 PowerShell NativeCommandError | `idf.py build` 看起来失败，其实成功 | `cmd /c "idf.py build > build\build_last.log 2>&1"` 再看日志 |
+| **构建 .sln 输出到 x64 子目录** | 改了代码却像没生效（在跑 `bin\Release` 的旧 exe） | 统一用 `csharp\run.ps1`，它只启动 `bin\x64\Release\net48` 并检查 exe 是否比源码新 |
 
 ---
 
