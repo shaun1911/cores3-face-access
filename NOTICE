@@ -1,0 +1,54 @@
+cores3-face-access
+Copyright 2026 the cores3-face-access authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Third-party components — NOT covered by the Apache-2.0 grant above
+================================================================================
+
+This repository is source only: no third-party binary is vendored here. The
+components below are pulled in by the build or must be obtained separately, and
+each keeps its own license. Check them before redistributing a built product.
+
+Build-time / package dependencies
+  * ESP-IDF (Espressif)                                  Apache-2.0
+  * LVGL                                                 MIT
+  * esp-dl, human_face_detect, esp_video, esp_new_jpeg   Apache-2.0
+  * espressif/m5stack_core_s3 BSP                        Apache-2.0
+  * Emgu.CV (managed wrapper for OpenCV)                 GPL-3.0  OR  commercial
+        -> the admin tool links Emgu.CV; distributing the built tool requires
+           either compliance with GPL-3.0 or an Emgu commercial license.
+  * OpenCV (native, via Emgu.CV runtime)                 Apache-2.0
+  * Microsoft.ML.OnnxRuntime                             MIT
+  * Newtonsoft.Json                                      MIT
+  * MySqlConnector                                       MIT
+  * pyserial / numpy / opencv-python (tools, tests)      BSD / BSD / Apache-2.0
+
+Model weights — NOT included in this repository
+  * YuNet face detection (`yunet.onnx`), opencv_zoo      MIT (see upstream)
+  * MobileFaceNet / ArcFace (`w600k_mbf.onnx`)           InsightFace model zoo
+        -> InsightFace pretrained models are released for non-commercial
+           research use. Confirm the license before commercial deployment, or
+           substitute a model you are licensed to use.
+
+Embedded fonts — generated, but derived from system fonts
+  * firmware/core3_face_idf/main/font_cn.c, font_big.c   glyph subset of SimHei
+  * firmware/core3_face_idf/main/font_ok.c               glyph subset of Arial Bold
+        -> SimHei and Arial are commercial fonts. Subsetting them for embedding
+           is a font-license question, not an Apache-2.0 question; replace them
+           with an openly licensed CJK font (e.g. Noto Sans SC / Source Han
+           Sans) before shipping a product.
+
+Not distributed at all
+  * MES_HAI SDK (`MES_HAI*.dll`, `MES.Tools.Identifiers`, `LogLibrary`,
+    `log4net`)                                           proprietary, vendor-supplied
+        -> obtain from your MES vendor; its terms forbid redistribution, which
+           is why .gitignore excludes it.
+
+================================================================================
+Data
+================================================================================
+No employee data, biometric template, captured frame or database dump is part
+of this repository. Anything under `data/`, `samples/` or `models/*.onnx` is
+excluded by .gitignore on purpose.

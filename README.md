@@ -148,4 +148,28 @@ ESP-DL 模型会把固件推到 ~2.5 MB，所以 `partitions.csv` 的 app 分区
 
 - 本仓库**不含**任何真人照片或员工数据；`data/`、`samples/` 均在 `.gitignore` 中。
 - 实际部署涉及人脸生物特征，请按当地个人信息保护法规取得告知与同意，并限制数据留存。
-- 仓库未随附任何许可证文件；未经作者许可，不构成对第三方使用的授权。
+
+## 许可证
+
+本仓库的源代码与文档采用 **Apache License 2.0** 授权，全文见 [`LICENSE`](LICENSE)。
+
+```
+Copyright 2026 the cores3-face-access authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    http://www.apache.org/licenses/LICENSE-2.0
+```
+
+**Apache-2.0 只覆盖本仓库自己的代码**。以下第三方内容各有自己的许可，
+分发构建产物前请逐项确认，清单见 [`NOTICE`](NOTICE)：
+
+| 内容 | 许可 | 注意 |
+|---|---|---|
+| Emgu.CV（管理端依赖） | **GPL-3.0 或商业授权** | 分发 exe 需遵守 GPL-3.0 或购买 Emgu 商业授权 |
+| MobileFaceNet/ArcFace 权重 | InsightFace 模型库条款 | 通常仅限非商业研究，商用需替换或另行授权 |
+| 固件内嵌中日字形（SimHei / Arial 子集） | 商业字体 | 量产前建议换成 Noto Sans SC / 思源黑体 |
+| MES_HAI SDK | 供应商专有 | 不在本仓库内，禁止再分发 |
+
+`License: Apache-2.0` — see [`NOTICE`](NOTICE) for third-party terms.
